@@ -25,6 +25,11 @@ function init() {
   return ready
 }
 
+// Recoverable error
+function softError(message) {
+  return Object.assign(new Error(message), { soft: true })
+}
+
 // Emscripten helper
 function freshDir(M, path) {
   try {
@@ -92,13 +97,15 @@ function ensureSlice(M, msg, view) {
     const margin = Math.min(Math.max(span * 3, 20000), 500000)
     const wStart = Math.max(1, view.start - margin)
     const wEnd = view.end + margin
+    // Invalidate
+    slice = { key: null, chr: null, start: 0, end: 0 }
     freshDir(M, '/slice')
     const remoteBams = msg.samples.map((s) => '/remote/' + s.cramName).join('\n')
     postMessage({ type: 'log', line: `Prefetching ${view.chr}:${wStart}-${wEnd}…` })
     const rc = M.ccall('wally_slice', 'number',
       ['string', 'string', 'string', 'string'],
       [remoteBams, '/ref/' + msg.refName, `${view.chr}:${wStart}-${wEnd}`, sliceBams.join('\n')])
-    if (rc !== 0) throw new Error(`prefetch (wally_slice) failed (${rc})`)
+    if (rc !== 0) throw softError(`prefetch (wally_slice) failed (${rc})`)
     slice = { key: remoteKey, chr: view.chr, start: wStart, end: wEnd }
   }
   return {
@@ -111,6 +118,7 @@ function ensureSlice(M, msg, view) {
 self.onmessage = async (ev) => {
   const msg = ev.data
   if (msg.type !== 'render' && msg.type !== 'dotplot') return
+  const id = msg.id
   try {
     const M = await init()
 
@@ -118,7 +126,7 @@ self.onmessage = async (ev) => {
     if (msg.mode === 'remote') {
       mountRemote(M, msg)
       const view = parseRegion(msg.region)
-      if (!view) throw new Error('Invalid region: ' + msg.region)
+      if (!view) throw softError('Invalid region: ' + msg.region)
       const s = ensureSlice(M, msg, view)
       bams = s.bams; genome = s.genome; prefetched = s.prefetched
       if (msg.anno && msg.annoName) bed = '/ref/' + msg.annoName
@@ -139,7 +147,7 @@ self.onmessage = async (ev) => {
           Number.isFinite(msg.mapq) ? msg.mapq : 1, msg.refTop === false ? 0 : 1])
       const elapsed = Math.round(performance.now() - t0)
       if (rc !== 0) {
-        postMessage({ type: 'error', message: `wally dotplot returned ${rc} - no primary reads in this region, or check the sample/reference.` })
+        postMessage({ type: 'error', id, message: `wally dotplot returned ${rc} - no primary reads in this region, or check the sample/reference.` })
         return
       }
       // longest-first
@@ -154,7 +162,7 @@ self.onmessage = async (ev) => {
         const ia = order.indexOf(a.read); const ib = order.indexOf(b.read)
         return (ia < 0 ? 1e9 : ia) - (ib < 0 ? 1e9 : ib)
       })
-      postMessage({ type: 'dotresult', plots, elapsed, prefetched }, plots.map((p) => p.png.buffer))
+      postMessage({ type: 'dotresult', id, plots, elapsed, prefetched }, plots.map((p) => p.png.buffer))
       return
     }
 
@@ -171,12 +179,12 @@ self.onmessage = async (ev) => {
     const elapsed = Math.round(performance.now() - t0)
 
     if (rc !== 0) {
-      postMessage({ type: 'error', message: `wally returned ${rc} - check the region, sample and reference genome and that indexes are present.` })
+      postMessage({ type: 'error', id, message: `wally returned ${rc} - check the region, sample and reference genome and that indexes are present.` })
       return
     }
     const png = M.FS.readFile('/wallyplot.png')
-    postMessage({ type: 'result', png, elapsed, xhr: xhrCount - xhr0, prefetched }, [png.buffer])
+    postMessage({ type: 'result', id, png, elapsed, xhr: xhrCount - xhr0, prefetched }, [png.buffer])
   } catch (e) {
-    postMessage({ type: 'error', message: String(e && e.message ? e.message : e) })
+    postMessage({ type: 'error', id, fatal: !(e && e.soft), message: String(e && e.message ? e.message : e) })
   }
 }

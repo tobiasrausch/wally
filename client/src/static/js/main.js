@@ -14,8 +14,6 @@ import exGeneBedTbi from 'url:../example/gene.bed.gz.tbi'
 
 const el = (id) => document.getElementById(id)
 
-const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' })
-
 const errorEl = el('wally-error')
 const errorMsgEl = el('error-message')
 const logEl = el('wally-log')
@@ -38,7 +36,97 @@ function showError(msg) {
 function appendLog(line) { logEl.textContent += line + '\n'; logEl.scrollTop = logEl.scrollHeight }
 function showResults(show) { resultsEl.classList.toggle('d-none', !show) }
 function activateTab(href) { $(`#mainTab a[href="${href}"]`).tab('show') }
-function busy(on) { el('btn-submit').disabled = on }
+
+// Worker jobs
+let worker = null
+let inflight = null
+let pending = null
+let jobSeq = 0
+const shown = { region: null, dotplot: null }
+let paintSeq = 0
+
+function syncBusy() {
+  const on = !!inflight
+  el('btn-submit').disabled = on
+  for (const b of document.querySelectorAll('.wally-cancel')) b.classList.toggle('d-none', !on)
+}
+
+function dropWorker() {
+  if (!worker) return
+  worker.onmessage = worker.onerror = worker.onmessageerror = null
+  worker.terminate()
+  worker = null
+}
+
+function ensureWorker() {
+  if (worker) return worker
+  const w = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' })
+  const failed = (ev) => {
+    if (w !== worker) return
+    if (ev && ev.preventDefault) ev.preventDefault()
+    workerFailed('The render worker stopped unexpectedly' + (ev && ev.message ? ': ' + ev.message : '.'))
+  }
+  w.onmessage = (ev) => { if (w === worker) onWorkerMessage(ev.data) }
+  w.onerror = failed
+  w.onmessageerror = failed
+  worker = w
+  return w
+}
+
+function workerFailed(message) {
+  dropWorker()
+  if (!pending) { showError(message); el('canvas').style.transform = '' }
+  finishJob()
+}
+
+function sendJob(job) {
+  inflight = job
+  logEl.textContent = ''
+  syncBusy()
+  try {
+    ensureWorker().postMessage(job.msg)
+  } catch (e) {
+    workerFailed('Could not start the render: ' + e.message)
+  }
+}
+
+function submitJob(msg, view) {
+  const job = { msg: { ...msg, id: ++jobSeq }, view: { ...view }, ref: msg.refUrl || msg.refName }
+  if (inflight) pending = job
+  else sendJob(job)
+}
+
+function finishJob() {
+  inflight = null
+  const next = pending
+  pending = null
+  if (next) sendJob(next)
+  else syncBusy()
+}
+
+function setRegionInputs(view) {
+  const region = fmtRegion(view)
+  el('region').value = region
+  el('regionNav').value = region
+  el('dotRegionNav').value = region
+}
+
+// Stop the running job
+function cancelJobs() {
+  const job = pending || inflight
+  if (!job) return
+  dropWorker()
+  inflight = null
+  pending = null
+  el('canvas').style.transform = ''
+  const last = shown[viewMode]
+  if (last && last.ref === job.ref) {
+    currentView = { ...last.view }
+    setRegionInputs(currentView)
+  }
+  appendLog('Cancelled.')
+  syncBusy()
+}
 
 const fpOpts = { allowMultiple: true, allowProcess: false, instantUpload: false, credits: false }
 const pondAln = FilePond.create(el('localAln'), {
@@ -222,18 +310,16 @@ function doRender(view) {
   const annoEl = el('anno')
   annoEl.disabled = !hasAnno
 
-  logEl.textContent = ''
   viewMode = 'region'
   el('dotplot-toolbar').classList.add('d-none')
   el('dotplot-container').classList.add('d-none')
   el('results-toolbar').classList.remove('d-none')
   showResults(true)
   activateTab('#result-tab')
-  busy(true)
 
   const width = plotWidth()
   const { tlheight, rdheight } = trackHeights()
-  worker.postMessage({
+  submitJob({
     type: 'render',
     ...source,
     region,
@@ -248,7 +334,7 @@ function doRender(view) {
     anno: hasAnno && annoEl.checked,
     mod: parseInt(el('modType').value, 10) || 0,
     mapq: mapQual()
-  })
+  }, view)
 }
 
 function zoom(factor) {
@@ -326,10 +412,9 @@ function doDotplot(view) {
   el('regionNav').value = region
   el('dotRegionNav').value = region
 
-  busy(true)
   const p = dotParams()
   const sampleIndex = parseInt(el('dotSample').value, 10) || 0
-  worker.postMessage({
+  submitJob({
     type: 'dotplot',
     ...source,
     region,
@@ -341,7 +426,7 @@ function doDotplot(view) {
     mapq: p.mapq,
     refTop: p.refTop,
     width: dotWidth()
-  })
+  }, view)
 }
 
 function enterDotplot() {
@@ -355,7 +440,6 @@ function enterDotplot() {
   showResults(false)
   el('dotplot-container').classList.remove('d-none')
   el('dotRegionNav').value = fmtRegion(currentView)
-  logEl.textContent = ''
   doDotplot(currentView)
 }
 
@@ -402,35 +486,54 @@ function renderGallery(plots) {
   }
 }
 
-worker.onmessage = (ev) => {
-  const msg = ev.data
-  if (msg.type === 'log') {
-    appendLog(msg.line)
-  } else if (msg.type === 'result') {
-    const blob = new Blob([msg.png], { type: 'image/png' })
-    const url = URL.createObjectURL(blob)
-    const img = new Image()
-    img.onload = () => {
-      const c = el('canvas')
-      c.width = img.width
-      c.height = img.height
-      c.getContext('2d').drawImage(img, 0, 0)
-      c.style.transform = ''
-      URL.revokeObjectURL(url)
-    }
-    img.src = url
-    showResults(true)
-    appendLog(`Rendered in ${msg.elapsed} ms${msg.prefetched ? ' (prefetched window)' : msg.xhr ? ` (${msg.xhr} requests)` : ' (cached)'}.`)
-    busy(false)
-  } else if (msg.type === 'dotresult') {
-    renderGallery(msg.plots)
-    appendLog(`Dotplot rendered in ${msg.elapsed} ms${msg.prefetched ? ' (prefetched window)' : ' (cached)'}.`)
-    busy(false)
-  } else if (msg.type === 'error') {
-    showError(msg.message)
-    busy(false)
+function paintRegion(msg, job) {
+  const token = ++paintSeq
+  const url = URL.createObjectURL(new Blob([msg.png], { type: 'image/png' }))
+  const img = new Image()
+  img.onload = () => {
+    URL.revokeObjectURL(url)
+    if (token !== paintSeq) return
+    const c = el('canvas')
+    c.width = img.width
+    c.height = img.height
+    c.getContext('2d').drawImage(img, 0, 0)
+    c.style.transform = ''
   }
+  img.onerror = () => {
+    URL.revokeObjectURL(url)
+    if (token !== paintSeq) return
+    el('canvas').style.transform = ''
+    showError('Could not display the plot, it may be too large for this browser.')
+  }
+  img.src = url
+  shown.region = { view: job.view, ref: job.ref }
+  showResults(true)
+  appendLog(`Rendered in ${msg.elapsed} ms${msg.prefetched ? ' (prefetched window)' : msg.xhr ? ` (${msg.xhr} requests)` : ' (cached)'}.`)
 }
+
+function onWorkerMessage(msg) {
+  if (msg.type === 'log') { appendLog(msg.line); return }
+  if (!inflight || msg.id !== inflight.msg.id) return
+  const job = inflight
+  const stale = !!pending
+  if (msg.type === 'error') {
+    if (msg.fatal) dropWorker()
+    if (!stale) { showError(msg.message); el('canvas').style.transform = '' }
+  } else if (!stale) {
+    if (msg.type === 'result' && viewMode === 'region') {
+      paintRegion(msg, job)
+    } else if (msg.type === 'dotresult' && viewMode === 'dotplot') {
+      renderGallery(msg.plots)
+      shown.dotplot = { view: job.view, ref: job.ref }
+      appendLog(`Dotplot rendered in ${msg.elapsed} ms${msg.prefetched ? ' (prefetched window)' : ' (cached)'}.`)
+    }
+  }
+  finishJob()
+}
+
+ensureWorker()
+
+for (const b of document.querySelectorAll('.wally-cancel')) b.addEventListener('click', cancelJobs)
 
 // Initial render
 el('btn-submit').addEventListener('click', () => doRender(parseRegion(el('region').value)))
@@ -521,7 +624,7 @@ async function loadExample() {
   doRender(parseRegion('chrA:76087-86128'))
 }
 el('btn-example').addEventListener('click', () => {
-  loadExample().catch((e) => { showError('Could not load the example: ' + e.message); busy(false) })
+  loadExample().catch((e) => { showError('Could not load the example: ' + e.message); syncBusy() })
 })
 
 // Defaults

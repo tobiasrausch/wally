@@ -14,6 +14,9 @@
 
 using namespace wallysworld;
 
+// Largest plot width or height in pixels
+#define WALLY_WASM_MAX_DIM 16384
+
 extern "C" {
 
   // Region subcommand
@@ -31,8 +34,12 @@ extern "C" {
     c.delsize = (delsize > 0) ? delsize : 1000;
     c.splits = 1;
     c.minMapQual = (mapQual >= 0) ? (uint32_t) mapQual : 1;
+    if ((width <= 0) || (width > WALLY_WASM_MAX_DIM) || (height > WALLY_WASM_MAX_DIM)) {
+      std::cerr << "wally error: invalid plot size " << width << "x" << height << std::endl;
+      return 2;
+    }
     c.width = (uint32_t) width;
-    c.height = (uint32_t) height;
+    c.height = (height > 0) ? (uint32_t) height : 0;
     c.tlheight = (tlheight > 0) ? (uint32_t) tlheight : 14;
     c.rdheight = (rdheight > 0) ? (uint32_t) rdheight : 12;
     if (c.rdheight > c.tlheight) c.rdheight = c.tlheight;
@@ -120,15 +127,26 @@ extern "C" {
 	return 6;
       }
       bam1_t* rec = bam_init1();
-      while (sam_itr_next(in, iter, rec) >= 0) {
-	if (sam_write1(out, hdr, rec) < 0) break;
+      bool writeFailed = false;
+      int rd = 0;
+      while ((rd = sam_itr_next(in, iter, rec)) >= 0) {
+	if (sam_write1(out, hdr, rec) < 0) { writeFailed = true; break; }
       }
       bam_destroy1(rec);
-      sam_close(out);
+      if (sam_close(out) < 0) writeFailed = true;
       hts_itr_destroy(iter);
       hts_idx_destroy(idx);
       bam_hdr_destroy(hdr);
       sam_close(in);
+
+      if (writeFailed) {
+	std::cerr << "wally error: failed to write " << outPaths[i] << std::endl;
+	return 9;
+      }
+      if (rd < -1) {
+	std::cerr << "wally error: failed to read " << inPaths[i] << std::endl;
+	return 8;
+      }
 
       if (sam_index_build(outPaths[i].c_str(), 0) < 0) return 7;
     }

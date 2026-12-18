@@ -191,6 +191,9 @@
                     title="Dotplot of the longest reads in this region">
               <i class="fas fa-braille"></i> Dotplot
             </button>
+            <button type="button" class="btn btn-outline-danger btn-sm wally-cancel d-none" title="Cancel the running render">
+              <i class="fas fa-times"></i> Cancel
+            </button>
           </div>
 
           <!-- dotplot toolbar -->
@@ -249,6 +252,9 @@
             </label>
             <input type="range" id="dotScale" class="wally-range" min="25" max="150" step="5" value="150"
                    title="Scale the dotplots" />
+            <button type="button" class="btn btn-outline-danger btn-sm wally-cancel d-none" title="Cancel the running render">
+              <i class="fas fa-times"></i> Cancel
+            </button>
           </div>
 
           <div id="wally-error" class="alert alert-danger d-none" role="alert">
