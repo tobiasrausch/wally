@@ -18,5 +18,8 @@
   "dependencies": {
     "choices.js": "^11.2.3",
     "filepond": "^4.32.12"
+  },
+  "overrides": {
+    "@lezer/lr": "1.4.13"
   }
 }
